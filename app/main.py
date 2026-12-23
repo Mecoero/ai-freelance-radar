@@ -1,10 +1,11 @@
-from fastapi import Depends, FastAPI, Query
+from fastapi import Depends, FastAPI, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
 from app.models.order import Order
 from app.schemas.order import OrderRead
+from app.services.ai_analyzer import analyze_new_orders
 from app.services.rss_parser import sync_freelancehunt_orders
 
 app = FastAPI(title="AI Freelance Radar", version="0.1.0")
@@ -20,12 +21,25 @@ async def sync_orders(db: AsyncSession = Depends(get_db)):
     return await sync_freelancehunt_orders(db)
 
 
+@app.post("/orders/analyze")
+async def analyze_orders(
+    limit: int = Query(default=5, ge=1, le=20),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        return await analyze_new_orders(db, limit=limit)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.get("/orders", response_model=list[OrderRead])
 async def list_orders(
     limit: int = Query(default=20, ge=1, le=100),
+    min_score: int | None = Query(default=None, ge=1, le=10),
     db: AsyncSession = Depends(get_db),
 ):
-    result = await db.execute(
-        select(Order).order_by(Order.created_at.desc()).limit(limit)
-    )
+    query = select(Order).order_by(Order.created_at.desc()).limit(limit)
+    if min_score is not None:
+        query = query.where(Order.ai_score >= min_score)
+    result = await db.execute(query)
     return list(result.scalars().all())
