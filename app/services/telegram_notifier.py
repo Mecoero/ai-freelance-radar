@@ -1,4 +1,5 @@
 import html
+
 import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -67,12 +68,22 @@ async def notify_top_orders(db: AsyncSession, limit: int = 10) -> dict[str, int]
             }
             try:
                 response = await client.post(api_url, json=payload)
-                response.raise_for_status()
+                if response.is_error:
+                    print(
+                        f"[Telegram] Помилка відправки замовлення {order.id}: "
+                        f"HTTP {response.status_code}"
+                    )
+                    failed += 1
+                    continue
+
                 order.status = "notified"
+                await db.commit()
                 sent += 1
-            except Exception as e:
-                print(f"Помилка відправки в Telegram для замовлення {order.id}: {e}")
+            except httpx.HTTPError as e:
+                print(
+                    f"[Telegram] Мережева помилка для замовлення {order.id}: "
+                    f"{type(e).__name__}"
+                )
                 failed += 1
 
-    await db.commit()
     return {"found": len(orders), "sent": sent, "failed": failed}

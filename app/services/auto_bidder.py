@@ -75,18 +75,24 @@ async def auto_bid_super_orders(db: AsyncSession, limit: int = 3) -> dict[str, i
                 )
                 if resp.is_error:
                     print(
-                        f"[AutoBid] Помилка для проєкту {project_id} "
-                        f"({resp.status_code}): {resp.text}"
+                        f"[AutoBid] Помилка для проєкту {project_id}: "
+                        f"HTTP {resp.status_code}"
                     )
                     failed += 1
                     continue
 
                 order.status = "auto_bid"
+                await db.commit()
                 sent += 1
-                print(f"[AutoBid] Авто-відгук відправлено на проєкт {project_id} ({order.ai_score}/10)")
-            except Exception as e:
-                print(f"[AutoBid] Помилка мережі для проєкту {project_id}: {e}")
+                print(
+                    f"[AutoBid] Авто-відгук відправлено на проєкт {project_id} "
+                    f"({order.ai_score}/10)"
+                )
+            except httpx.HTTPError as e:
+                print(
+                    f"[AutoBid] Помилка мережі для проєкту {project_id}: "
+                    f"{type(e).__name__}"
+                )
                 failed += 1
 
-    await db.commit()
     return {"eligible": len(orders), "sent": sent, "failed": failed}

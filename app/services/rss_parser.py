@@ -11,59 +11,36 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.models.order import Order
 
-RSS_SOURCES: list[dict[str, str]] = [
-    {
-        "name": "weworkremotely_prog",
-        "url": "https://weworkremotely.com/categories/remote-programming-jobs.rss",
-    },
-]
-
-EXCLUDE_TITLE_KEYWORDS = (
-    "[for hire]",
-    "for hire",
-    "wordpress",
-    "tilda",
-    "1c",
-    "1с",
-    "smm",
-    "таргет",
-    "копирайт",
-    "копірайт",
-    "переводчик",
-    "перекладач",
-    "видеомонтаж",
-    "відеомонтаж",
-    "линкбилд",
-    "лінкбілд",
-    "дизайн лого",
-    "баннер",
-    "реклам", "tiktok", "instagram", "facebook ads",
-    "монетизац", "просуван", "продвижен", "трафік", "трафик",
-    "маркетинг", "маркетолог", "таргетолог", "seo", "контекст",
+# Заборонені слова/основи в заголовку (починаються з межі слова)
+EXCLUDE_TITLE_PATTERN = re.compile(
+    r"\b("
+    r"for hire|wordpress|tilda|1c|1с|smm|seo|tiktok|instagram|facebook ads|"
+    r"таргет\w*|реклам\w*|монетизац\w*|просуван\w*|продвижен\w*|"
+    r"трафік\w*|трафик\w*|маркетинг\w*|маркетолог\w*|контекст\w*|"
+    r"копирайт\w*|копірайт\w*|переводчик\w*|перекладач\w*|"
+    r"видеомонтаж\w*|відеомонтаж\w*|линкбилд\w*|лінкбілд\w*|"
+    r"дизайн лого|баннер\w*"
+    r")\b",
+    re.IGNORECASE,
 )
 
-INCLUDE_KEYWORDS = (
-    # Твій основний стек
-    "python", "fastapi", "django", "aiogram", "telegram", "телеграм",
-    "discord", "бот", "bot", "парсер", "парсинг", "parser", "scraping",
-    "scraper", "скрипт", "script", "автоматизац", "automation",
-    "backend", "бекенд", "api", "postgres", "ai ", "llm", "gemini", "openai",
-    # Деплой, сервери та фікс багів
-    "docker", "deploy", "деплой", "розгорнут", "развернут",
-    "vps", "vds", "сервер", "server", "хостинг", "hosting",
-    "railway", "heroku", "nginx", "systemd", "linux", "ubuntu",
-    "баг", "bug", "fix", "пофіксити", "пофиксить", "виправити", "исправить",
-    "допрацювати", "доработать", "помилк", "ошибк", "troubleshoot", "debug",
-    # Вайбкодинг і доведення ШІ-коду до продакшену
-    "vibe coding", "vibecoding", "вайбкод",
-    "cursor", "lovable", "bolt.new", "replit", "windsurf", "v0",
-    "chatgpt", "claude", "ai-generated", "нейромереж", "нейросет",
-    "довести до", "запустити на сервері", "не працює код", "не работает код",
-
-    "telegram-бот", "telegram бот", "telegram bot",
-    "телеграм-бот", "телеграм бот", "tg-бот", "tg бот",
-    "discord-бот", "discord бот", "discord bot", "дискорд бот",
-    "telethon", "pyrogram", "telebot", "discord.py",
+# Точні слова (англійські/короткі) + основи українських/російських слів
+INCLUDE_PATTERN = re.compile(
+    r"\b("
+    r"python|fastapi|django|aiogram|telethon|pyrogram|telebot|"
+    r"discord\.py|discord-бот|discord бот|discord bot|дискорд бот|"
+    r"telegram-бот|telegram бот|telegram bot|телеграм-бот|телеграм бот|tg-бот|tg бот|"
+    r"bot|bots|бот|бота|боту|ботів|ботов|"
+    r"parser|scraping|scraper|парсер\w*|парсинг\w*|"
+    r"script|scripts|скрипт\w*|automation|автоматизац\w*|"
+    r"backend|бекенд|api|postgres|postgresql|sqlite|llm|gemini|openai|"
+    r"docker|deploy|деплой\w*|розгорнут\w*|развернут\w*|"
+    r"vps|vds|сервер\w*|server|хостинг\w*|hosting|railway|heroku|nginx|systemd|linux|ubuntu|"
+    r"bug|bugs|fix|troubleshoot|debug|баг\w*|пофіксит\w*|пофиксит\w*|виправит\w*|исправит\w*|"
+    r"допрацюват\w*|доработат\w*|"
+    r"vibe coding|vibecoding|вайбкод\w*|cursor|lovable|bolt\.new|replit|windsurf|ai-generated"
+    r")\b",
+    re.IGNORECASE,
 )
 
 HEADERS = {
@@ -84,13 +61,9 @@ def clean_html(raw_text: str) -> str:
 
 
 def is_relevant_order(title: str, description: str) -> bool:
-    title_low = title.lower()
-    full_text = f"{title_low} {description.lower()}"
-
-    if any(word in title_low for word in EXCLUDE_TITLE_KEYWORDS):
+    if EXCLUDE_TITLE_PATTERN.search(title):
         return False
-
-    return any(word in full_text for word in INCLUDE_KEYWORDS)
+    return bool(INCLUDE_PATTERN.search(f"{title} {description}"))
 
 
 def is_fresh(published_at: datetime | None, max_age_hours: int | None = None) -> bool:
@@ -195,69 +168,6 @@ async def fetch_freelancehunt_api(
     return stats
 
 
-async def fetch_remotive(
-    client: httpx.AsyncClient, db: AsyncSession, seen_ids: set[str]
-) -> dict:
-    stats = {"fetched": 0, "added": 0, "stale": 0, "too_many_bids": 0, "filtered_out": 0}
-    resp = await client.get(
-        "https://remotive.com/api/remote-jobs",
-        params={"category": "software-dev", "limit": 25},
-    )
-    resp.raise_for_status()
-
-    for job in resp.json().get("jobs", []):
-        stats["fetched"] += 1
-        res = save_if_valid(
-            db,
-            seen_ids,
-            external_id=f"remotive_{job.get('id')}",
-            source="remotive",
-            title=clean_html(job.get("title", "Без назви")),
-            description=clean_html(job.get("description", "")),
-            url=job.get("url", ""),
-            published_at=parse_iso_date(job.get("publication_date")),
-            budget=job.get("salary") or None,
-            max_age_hours=48,
-        )
-        if res in stats:
-            stats[res] += 1
-    return stats
-
-
-async def fetch_jobicy(
-    client: httpx.AsyncClient, db: AsyncSession, seen_ids: set[str]
-) -> dict:
-    stats = {"fetched": 0, "added": 0, "stale": 0, "too_many_bids": 0, "filtered_out": 0}
-    resp = await client.get(
-        "https://jobicy.com/api/v2/remote-jobs",
-        params={"count": 25, "tag": "python"},
-    )
-    resp.raise_for_status()
-
-    for job in resp.json().get("jobs", []):
-        stats["fetched"] += 1
-        sal_min = job.get("salaryMin")
-        sal_max = job.get("salaryMax")
-        currency = job.get("salaryCurrency") or ""
-        budget = f"{sal_min}-{sal_max} {currency}".strip() if sal_min and sal_max else None
-
-        res = save_if_valid(
-            db,
-            seen_ids,
-            external_id=f"jobicy_{job.get('id')}",
-            source="jobicy",
-            title=clean_html(job.get("jobTitle", "Без назви")),
-            description=clean_html(job.get("jobDescription") or job.get("jobExcerpt") or ""),
-            url=job.get("url", ""),
-            published_at=parse_iso_date(job.get("pubDate")),
-            budget=budget,
-            max_age_hours=48,
-        )
-        if res in stats:
-            stats[res] += 1
-    return stats
-
-
 async def fetch_rss_source(
     client: httpx.AsyncClient,
     name: str,
@@ -300,7 +210,6 @@ async def sync_all_orders(db: AsyncSession) -> dict:
     async with httpx.AsyncClient(
         headers=HEADERS, timeout=20.0, follow_redirects=True
     ) as client:
-        # 1. Freelancehunt (фільтр свіжості з .env — 6 годин)
         try:
             if settings.freelancehunt_api_token:
                 report["freelancehunt"] = await fetch_freelancehunt_api(
@@ -314,29 +223,75 @@ async def sync_all_orders(db: AsyncSession) -> dict:
         except Exception as e:
             report["freelancehunt"] = {"error": str(e)}
 
-        # 2. Remotive API (міжнародні remote-замовлення/вакансії, вікно 48 год)
         try:
-            report["remotive"] = await fetch_remotive(client, db, seen_ids)
-            total_added += report["remotive"]["added"]
+            report["freelancer_com"] = await fetch_freelancer_com(client, db, seen_ids)
+            total_added += report["freelancer_com"]["added"]
         except Exception as e:
-            report["remotive"] = {"error": str(e)}
-
-        # 3. Jobicy API (Python remote, вікно 48 год)
-        try:
-            report["jobicy"] = await fetch_jobicy(client, db, seen_ids)
-            total_added += report["jobicy"]["added"]
-        except Exception as e:
-            report["jobicy"] = {"error": str(e)}
-
-        # 4. Інші RSS-джерела (We Work Remotely, вікно 48 год)
-        for src in RSS_SOURCES:
-            try:
-                report[src["name"]] = await fetch_rss_source(
-                    client, src["name"], src["url"], db, seen_ids, max_age_hours=48
-                )
-                total_added += report[src["name"]]["added"]
-            except Exception as e:
-                report[src["name"]] = {"error": str(e)}
+            report["freelancer_com"] = {"error": str(e)}
 
     await db.commit()
     return {"total_added": total_added, "sources": report}
+
+FREELANCER_QUERIES = (
+    "python bot",
+    "telegram bot",
+    "discord bot",
+    "python scraping",
+    "docker deploy",
+)
+
+
+async def fetch_freelancer_com(
+    client: httpx.AsyncClient, db: AsyncSession, seen_ids: set[str]
+) -> dict:
+    stats = {"fetched": 0, "added": 0, "stale": 0, "too_many_bids": 0, "filtered_out": 0}
+
+    for query in FREELANCER_QUERIES:
+        resp = await client.get(
+            "https://www.freelancer.com/api/projects/0.1/projects/active/",
+            params={
+                "query": query,
+                "limit": 15,
+                "full_description": "true",
+                "compact": "false",
+            },
+        )
+        resp.raise_for_status()
+        projects = resp.json().get("result", {}).get("projects", [])
+
+        for proj in projects:
+            stats["fetched"] += 1
+            time_submitted = proj.get("time_submitted")
+            published_at = (
+                datetime.fromtimestamp(time_submitted, tz=timezone.utc)
+                if time_submitted
+                else None
+            )
+            bid_stats = proj.get("bid_stats") or {}
+            budget_obj = proj.get("budget") or {}
+            currency = (proj.get("currency") or {}).get("code", "USD")
+            min_b = budget_obj.get("minimum")
+            max_b = budget_obj.get("maximum")
+            budget = f"{min_b}-{max_b} {currency}" if min_b and max_b else None
+
+            seo_url = proj.get("seo_url") or ""
+            url = f"https://www.freelancer.com/projects/{seo_url}" if seo_url else ""
+
+            res = save_if_valid(
+                db,
+                seen_ids,
+                external_id=f"fl_{proj.get('id')}",
+                source="freelancer_com",
+                title=clean_html(proj.get("title", "Без назви")),
+                description=clean_html(
+                    proj.get("description") or proj.get("preview_description") or ""
+                ),
+                url=url,
+                published_at=published_at,
+                bids_count=bid_stats.get("bid_count"),
+                budget=budget,
+            )
+            if res in stats:
+                stats[res] += 1
+
+    return stats
