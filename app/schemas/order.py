@@ -17,3 +17,4 @@ class OrderRead(BaseModel):
     draft_bid: str | None = None
     status: str
     created_at: datetime
+    bids_count: int | None = None

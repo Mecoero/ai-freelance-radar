@@ -29,6 +29,7 @@ SYSTEM_PROMPT = """
 
 Якщо score >= 7, напиши лаконічну, професійну чернетку відгуку мовою замовлення (без води,
 з фокусом на технічне рішення і 1-2 уточнюючих питання). Якщо score < 7, залиш draft_bid порожнім.
+- Враховуй кількість відгуків: якщо вже 20+ відгуків, знижуй оцінку на 1-2 бали через високу конкуренцію; якщо 0-3 відгуки — це перевага.
 """
 
 
@@ -51,8 +52,13 @@ async def analyze_new_orders(db: AsyncSession, limit: int = 5) -> dict[str, int]
     failed = 0
 
     for order in orders:
+        bids_info = (
+            str(order.bids_count) if order.bids_count is not None else "невідомо"
+        )
         prompt = (
             f"{SYSTEM_PROMPT}\n\n"
+            f"Майданчик: {order.source}\n"
+            f"Кількість відгуків/ставок: {bids_info}\n"
             f"Назва замовлення: {order.title}\n"
             f"Опис: {order.description[:2000]}"
         )
@@ -76,7 +82,7 @@ async def analyze_new_orders(db: AsyncSession, limit: int = 5) -> dict[str, int]
         except Exception as e:
             print(f"Помилка аналізу замовлення {order.id}: {e}")
             failed += 1
-            
+
         await asyncio.sleep(13)
 
     await db.commit()

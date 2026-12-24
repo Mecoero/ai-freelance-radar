@@ -13,9 +13,15 @@ def format_order_message(order: Order) -> str:
     url = html.escape(order.url)
     draft = html.escape((order.draft_bid or "")[:2000])
 
+    bids_line = (
+        f"👥 Відгуків: <b>{order.bids_count}</b>\n"
+        if order.bids_count is not None
+        else ""
+    )
     text = (
-        f"🔥 <b>Нове замовлення ({order.ai_score}/10)</b>\n\n"
+        f"🔥 <b>Нове замовлення ({order.ai_score}/10)</b> [{html.escape(order.source)}]\n\n"
         f"<b>{title}</b>\n"
+        f"{bids_line}"
         f"💡 <i>{reason}</i>\n\n"
         f'🔗 <a href="{url}">Відкрити на біржі</a>'
     )

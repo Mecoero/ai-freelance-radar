@@ -20,3 +20,4 @@ class Order(Base):
     draft_bid: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(50), default="new")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    bids_count: Mapped[int | None] = mapped_column(Integer, nullable=True)

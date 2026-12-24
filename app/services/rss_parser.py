@@ -1,4 +1,8 @@
+import calendar
+from datetime import datetime, timedelta, timezone
+import html
 import re
+
 import feedparser
 import httpx
 from sqlalchemy import select
@@ -7,56 +11,335 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.models.order import Order
 
-HTML_TAG_RE = re.compile(r"<[^>]+>")
+RSS_SOURCES: list[dict[str, str]] = [
+    {
+        "name": "weworkremotely_prog",
+        "url": "https://weworkremotely.com/categories/remote-programming-jobs.rss",
+    },
+]
+
+EXCLUDE_TITLE_KEYWORDS = (
+    "[for hire]",
+    "for hire",
+    "wordpress",
+    "tilda",
+    "1c",
+    "1с",
+    "smm",
+    "таргет",
+    "копирайт",
+    "копірайт",
+    "переводчик",
+    "перекладач",
+    "видеомонтаж",
+    "відеомонтаж",
+    "линкбилд",
+    "лінкбілд",
+    "дизайн лого",
+    "баннер",
+)
+
+INCLUDE_KEYWORDS = (
+    "python",
+    "fastapi",
+    "django",
+    "aiogram",
+    "telegram",
+    "телеграм",
+    "discord",
+    "бот",
+    "bot",
+    "парсер",
+    "парсинг",
+    "parser",
+    "scraping",
+    "scraper",
+    "скрипт",
+    "script",
+    "автоматизац",
+    "automation",
+    "backend",
+    "бекенд",
+    "api",
+    "postgres",
+    "docker",
+    "ai ",
+    "llm",
+    "gemini",
+    "openai",
+)
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, application/rss+xml, application/xml, text/xml, */*",
+}
 
 
 def clean_html(raw_text: str) -> str:
-    return HTML_TAG_RE.sub("", raw_text or "").strip()
+    text = html.unescape(raw_text or "")
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
 
 
-async def sync_freelancehunt_orders(db: AsyncSession) -> dict[str, int]:
-    headers = {"User-Agent": "AI-Freelance-Radar/0.1"}
-    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-        response = await client.get(settings.freelancehunt_rss_url, headers=headers)
-        response.raise_for_status()
+def is_relevant_order(title: str, description: str) -> bool:
+    title_low = title.lower()
+    full_text = f"{title_low} {description.lower()}"
 
-    feed = feedparser.parse(response.text)
-    entries = feed.entries
-    if not entries:
-        return {"fetched": 0, "added": 0}
+    if any(word in title_low for word in EXCLUDE_TITLE_KEYWORDS):
+        return False
 
-    candidate_ids = [
-        str(entry.get("id") or entry.get("link"))
-        for entry in entries
-        if entry.get("id") or entry.get("link")
-    ]
+    return any(word in full_text for word in INCLUDE_KEYWORDS)
 
-    result = await db.execute(
-        select(Order.external_id).where(Order.external_id.in_(candidate_ids))
+
+def is_fresh(published_at: datetime | None, max_age_hours: int | None = None) -> bool:
+    if published_at is None:
+        return True
+    hours = max_age_hours if max_age_hours is not None else settings.max_order_age_hours
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+    return published_at >= cutoff
+
+
+def parse_rss_date(entry) -> datetime | None:
+    struct_time = entry.get("published_parsed") or entry.get("updated_parsed")
+    if not struct_time:
+        return None
+    ts = calendar.timegm(struct_time)
+    return datetime.fromtimestamp(ts, tz=timezone.utc)
+
+
+def parse_iso_date(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def save_if_valid(
+    db: AsyncSession,
+    seen_ids: set[str],
+    *,
+    external_id: str,
+    source: str,
+    title: str,
+    description: str,
+    url: str,
+    published_at: datetime | None,
+    bids_count: int | None = None,
+    budget: str | None = None,
+    max_age_hours: int | None = None,
+) -> str:
+    if not external_id or external_id in seen_ids:
+        return "duplicate"
+    if not is_fresh(published_at, max_age_hours=max_age_hours):
+        return "stale"
+    if bids_count is not None and bids_count > settings.max_bids_count:
+        return "too_many_bids"
+    if not is_relevant_order(title, description):
+        return "filtered_out"
+
+    order = Order(
+        external_id=external_id,
+        source=source,
+        title=title[:500],
+        description=description,
+        url=url,
+        budget=budget,
+        bids_count=bids_count,
+        status="new",
     )
-    existing_ids = set(result.scalars().all())
+    db.add(order)
+    seen_ids.add(external_id)
+    return "added"
 
-    new_orders: list[Order] = []
-    seen_in_batch: set[str] = set()
 
-    for entry in entries:
-        ext_id = str(entry.get("id") or entry.get("link") or "")
-        if not ext_id or ext_id in existing_ids or ext_id in seen_in_batch:
-            continue
+async def fetch_freelancehunt_api(
+    client: httpx.AsyncClient, db: AsyncSession, seen_ids: set[str]
+) -> dict:
+    stats = {"fetched": 0, "added": 0, "stale": 0, "too_many_bids": 0, "filtered_out": 0}
+    resp = await client.get(
+        "https://api.freelancehunt.com/v2/projects",
+        headers={"Authorization": f"Bearer {settings.freelancehunt_api_token}"},
+    )
+    resp.raise_for_status()
+    data = resp.json().get("data", [])
 
-        seen_in_batch.add(ext_id)
-        new_orders.append(
-            Order(
-                external_id=ext_id,
-                source="freelancehunt",
-                title=(entry.get("title") or "No title")[:500],
-                description=clean_html(entry.get("summary") or entry.get("description") or ""),
-                url=(entry.get("link") or "")[:1000],
-            )
+    for item in data:
+        stats["fetched"] += 1
+        attrs = item.get("attributes", {})
+        budget_obj = attrs.get("budget")
+        budget = (
+            f"{budget_obj['amount']} {budget_obj['currency']}"
+            if isinstance(budget_obj, dict) and budget_obj.get("amount")
+            else None
         )
+        link = item.get("links", {}).get("self", {}).get("web") or ""
+        res = save_if_valid(
+            db,
+            seen_ids,
+            external_id=f"fh_{item.get('id')}",
+            source="freelancehunt",
+            title=clean_html(attrs.get("name", "Без назви")),
+            description=clean_html(attrs.get("description", "")),
+            url=link,
+            published_at=parse_iso_date(attrs.get("published_at")),
+            bids_count=attrs.get("bid_count"),
+            budget=budget,
+        )
+        if res in stats:
+            stats[res] += 1
+    return stats
 
-    if new_orders:
-        db.add_all(new_orders)
-        await db.commit()
 
-    return {"fetched": len(entries), "added": len(new_orders)}
+async def fetch_remotive(
+    client: httpx.AsyncClient, db: AsyncSession, seen_ids: set[str]
+) -> dict:
+    stats = {"fetched": 0, "added": 0, "stale": 0, "too_many_bids": 0, "filtered_out": 0}
+    resp = await client.get(
+        "https://remotive.com/api/remote-jobs",
+        params={"category": "software-dev", "limit": 25},
+    )
+    resp.raise_for_status()
+
+    for job in resp.json().get("jobs", []):
+        stats["fetched"] += 1
+        res = save_if_valid(
+            db,
+            seen_ids,
+            external_id=f"remotive_{job.get('id')}",
+            source="remotive",
+            title=clean_html(job.get("title", "Без назви")),
+            description=clean_html(job.get("description", "")),
+            url=job.get("url", ""),
+            published_at=parse_iso_date(job.get("publication_date")),
+            budget=job.get("salary") or None,
+            max_age_hours=48,
+        )
+        if res in stats:
+            stats[res] += 1
+    return stats
+
+
+async def fetch_jobicy(
+    client: httpx.AsyncClient, db: AsyncSession, seen_ids: set[str]
+) -> dict:
+    stats = {"fetched": 0, "added": 0, "stale": 0, "too_many_bids": 0, "filtered_out": 0}
+    resp = await client.get(
+        "https://jobicy.com/api/v2/remote-jobs",
+        params={"count": 25, "tag": "python"},
+    )
+    resp.raise_for_status()
+
+    for job in resp.json().get("jobs", []):
+        stats["fetched"] += 1
+        sal_min = job.get("salaryMin")
+        sal_max = job.get("salaryMax")
+        currency = job.get("salaryCurrency") or ""
+        budget = f"{sal_min}-{sal_max} {currency}".strip() if sal_min and sal_max else None
+
+        res = save_if_valid(
+            db,
+            seen_ids,
+            external_id=f"jobicy_{job.get('id')}",
+            source="jobicy",
+            title=clean_html(job.get("jobTitle", "Без назви")),
+            description=clean_html(job.get("jobDescription") or job.get("jobExcerpt") or ""),
+            url=job.get("url", ""),
+            published_at=parse_iso_date(job.get("pubDate")),
+            budget=budget,
+            max_age_hours=48,
+        )
+        if res in stats:
+            stats[res] += 1
+    return stats
+
+
+async def fetch_rss_source(
+    client: httpx.AsyncClient,
+    name: str,
+    url: str,
+    db: AsyncSession,
+    seen_ids: set[str],
+    max_age_hours: int | None = None,
+) -> dict:
+    stats = {"fetched": 0, "added": 0, "stale": 0, "too_many_bids": 0, "filtered_out": 0}
+    resp = await client.get(url)
+    resp.raise_for_status()
+    feed = feedparser.parse(resp.text)
+
+    for entry in feed.entries:
+        stats["fetched"] += 1
+        external_id = (entry.get("id") or entry.get("link") or "").strip()
+        res = save_if_valid(
+            db,
+            seen_ids,
+            external_id=external_id,
+            source=name,
+            title=clean_html(entry.get("title", "Без назви")),
+            description=clean_html(entry.get("summary") or entry.get("description") or ""),
+            url=(entry.get("link") or external_id).strip(),
+            published_at=parse_rss_date(entry),
+            bids_count=None,
+            max_age_hours=max_age_hours,
+        )
+        if res in stats:
+            stats[res] += 1
+    return stats
+
+
+async def sync_all_orders(db: AsyncSession) -> dict:
+    existing_result = await db.execute(select(Order.external_id))
+    seen_ids = set(existing_result.scalars().all())
+    report: dict[str, dict] = {}
+    total_added = 0
+
+    async with httpx.AsyncClient(
+        headers=HEADERS, timeout=20.0, follow_redirects=True
+    ) as client:
+        # 1. Freelancehunt (фільтр свіжості з .env — 6 годин)
+        try:
+            if settings.freelancehunt_api_token:
+                report["freelancehunt"] = await fetch_freelancehunt_api(
+                    client, db, seen_ids
+                )
+            else:
+                report["freelancehunt"] = await fetch_rss_source(
+                    client, "freelancehunt", settings.freelancehunt_rss_url, db, seen_ids
+                )
+            total_added += report["freelancehunt"]["added"]
+        except Exception as e:
+            report["freelancehunt"] = {"error": str(e)}
+
+        # 2. Remotive API (міжнародні remote-замовлення/вакансії, вікно 48 год)
+        try:
+            report["remotive"] = await fetch_remotive(client, db, seen_ids)
+            total_added += report["remotive"]["added"]
+        except Exception as e:
+            report["remotive"] = {"error": str(e)}
+
+        # 3. Jobicy API (Python remote, вікно 48 год)
+        try:
+            report["jobicy"] = await fetch_jobicy(client, db, seen_ids)
+            total_added += report["jobicy"]["added"]
+        except Exception as e:
+            report["jobicy"] = {"error": str(e)}
+
+        # 4. Інші RSS-джерела (We Work Remotely, вікно 48 год)
+        for src in RSS_SOURCES:
+            try:
+                report[src["name"]] = await fetch_rss_source(
+                    client, src["name"], src["url"], db, seen_ids, max_age_hours=48
+                )
+                total_added += report[src["name"]]["added"]
+            except Exception as e:
+                report[src["name"]] = {"error": str(e)}
+
+    await db.commit()
+    return {"total_added": total_added, "sources": report}
