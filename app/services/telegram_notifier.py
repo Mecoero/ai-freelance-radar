@@ -13,13 +13,19 @@ def format_order_message(order: Order) -> str:
     url = html.escape(order.url)
     draft = html.escape((order.draft_bid or "")[:2000])
 
+    header = (
+        f"🤖 <b>АВТО-ВІДГУК ВІДПРАВЛЕНО ({order.ai_score}/10)</b>"
+        if order.status == "auto_bid"
+        else f"🔥 <b>Нове замовлення ({order.ai_score}/10)</b>"
+    )
     bids_line = (
         f"👥 Відгуків: <b>{order.bids_count}</b>\n"
         if order.bids_count is not None
         else ""
     )
+
     text = (
-        f"🔥 <b>Нове замовлення ({order.ai_score}/10)</b> [{html.escape(order.source)}]\n\n"
+        f"{header} [{html.escape(order.source)}]\n\n"
         f"<b>{title}</b>\n"
         f"{bids_line}"
         f"💡 <i>{reason}</i>\n\n"
@@ -37,7 +43,7 @@ async def notify_top_orders(db: AsyncSession, limit: int = 10) -> dict[str, int]
     result = await db.execute(
         select(Order)
         .where(
-            Order.status == "analyzed",
+            Order.status.in_(["analyzed", "auto_bid"]),
             Order.ai_score >= settings.notify_min_score,
         )
         .order_by(Order.ai_score.desc(), Order.id.desc())

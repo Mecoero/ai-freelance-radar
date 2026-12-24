@@ -15,6 +15,10 @@ class Settings(BaseSettings):
     enable_scheduler: bool = True
     sync_interval_minutes: int = 15
     analyze_batch_limit: int = 5
+    auto_bid_enabled: bool = False
+    auto_bid_min_score: int = 9
+    auto_bid_default_days: int = 2
+    auto_bid_default_budget_uah: int = 1500
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
