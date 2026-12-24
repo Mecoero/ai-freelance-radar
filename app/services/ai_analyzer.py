@@ -1,3 +1,4 @@
+import asyncio
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
@@ -75,6 +76,8 @@ async def analyze_new_orders(db: AsyncSession, limit: int = 5) -> dict[str, int]
         except Exception as e:
             print(f"Помилка аналізу замовлення {order.id}: {e}")
             failed += 1
+            
+        await asyncio.sleep(13)
 
     await db.commit()
     return {"processed": len(orders), "analyzed": analyzed, "failed": failed}

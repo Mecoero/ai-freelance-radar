@@ -7,6 +7,7 @@ from app.models.order import Order
 from app.schemas.order import OrderRead
 from app.services.ai_analyzer import analyze_new_orders
 from app.services.rss_parser import sync_freelancehunt_orders
+from app.services.telegram_notifier import notify_top_orders
 
 app = FastAPI(title="AI Freelance Radar", version="0.1.0")
 
@@ -32,13 +33,24 @@ async def analyze_orders(
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@app.post("/orders/notify")
+async def notify_orders(
+    limit: int = Query(default=10, ge=1, le=20),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        return await notify_top_orders(db, limit=limit)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.get("/orders", response_model=list[OrderRead])
 async def list_orders(
     limit: int = Query(default=20, ge=1, le=100),
     min_score: int | None = Query(default=None, ge=1, le=10),
     db: AsyncSession = Depends(get_db),
 ):
-    query = select(Order).order_by(Order.created_at.desc()).limit(limit)
+    query = select(Order).order_by(Order.created_at.desc(), Order.id.desc()).limit(limit)
     if min_score is not None:
         query = query.where(Order.ai_score >= min_score)
     result = await db.execute(query)
